@@ -1,0 +1,130 @@
+name: Check variant lists and unused templates
+on:
+  push:
+    branches: ['verify/variants-c0ca2ea']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.11','3.15']
+    defaults:
+      run:
+        shell: bash -el {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: openmm/pdbfixer
+          ref: c0ca2eabc806ea8f174e6d17ceca3001180e0204
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify trial merge
+        run: |
+          set -eu
+          git log -3 --format=%H
+          test "$(git rev-parse HEAD)" = c0ca2eabc806ea8f174e6d17ceca3001180e0204
+          test "$(git rev-parse HEAD^1)" = 27bdac6bebc1e646e2cb6e7b21e15b902c101903
+          test "$(git rev-parse HEAD^2)" = 28a1e0102e53b94d26cc271e113345685058b838
+          git diff --check HEAD^1 HEAD
+      - uses: conda-incubator/setup-miniconda@v4
+        with:
+          miniforge-version: latest
+          python-version: ${{ matrix.python }}
+          activate-environment: pdbfixer-dev
+          environment-file: devtools/environment-dev.yaml
+      - name: Install PDBFixer
+        run: pip install -e .
+      - name: Compare selections on both revisions
+        run: |
+          python -u - <<'PY'
+          from pathlib import Path
+          import platform, timeit, subprocess, statistics, tracemalloc, gc, random
+          from unittest.mock import patch
+          import openmm, openmm.app as app
+          import pdbfixer.pdbfixer as mod
+          src='pdbfixer/pdbfixer.py'
+          assert Path(mod.__file__).resolve()==Path(src).resolve()
+          print('ENV',platform.python_version(),openmm.__version__,mod.__file__)
+          base=vars(mod).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD^1:'+src]),'master/pdbfixer.py','exec'),base)
+          root=Path('pdbfixer/tests/data')
+          classes=[base['PDBFixer'],mod.PDBFixer]
+          def capture(self,variants,**kwargs):
+              self.topology.captured = variants
+          def run(f):
+              f.addMissingHydrogens()
+              return f.topology.captured
+          def check(fixers,label=None,loops=1):
+              a,b=map(run,fixers)
+              assert a==b
+              if label is None: return
+              times=[[],[]]
+              for r in range(8):
+                  for k in (r%2,1-r%2):
+                      times[k].append(timeit.timeit(lambda:run(fixers[k]),number=loops)*1000/loops)
+              peaks=[]
+              for f in fixers:
+                  gc.collect()
+                  tracemalloc.start()
+                  run(f)
+                  peaks.append(tracemalloc.get_traced_memory()[1])
+                  tracemalloc.stop()
+              before,after=map(statistics.median,times)
+              print('RESULT',label,'residues',len(a),'matched',sum(x is not None for x in a),'ms',round(before,6),round(after,6),'ratio',round(before/after,2),'traced bytes',peaks)
+          def make(name):
+              fs=[cls(filename=str(root/name)) for cls in classes]
+              for f in fs: f._downloadNonstandardDefinitions=lambda:{}
+              return fs
+          def register(fs):
+              pdb=app.PDBFile(str(root/'CAS.pdb'))
+              m=app.Modeller(pdb.topology,pdb.positions)
+              m.delete([list(m.topology.atoms())[-1]])
+              terminal=[x.name in ('H2','OXT','HXT') for x in m.topology.atoms()]
+              for f in fs: f.registerTemplate(m.topology,m.positions,terminal)
+          def graph(names,edges):
+              top=app.Topology()
+              chain=top.addChain()
+              nodes=[]
+              for name in names:
+                  res=top.addResidue(name,chain)
+                  a=top.addAtom('C',app.element.carbon,res)
+                  b=top.addAtom('O',app.element.oxygen,res)
+                  top.addBond(a,b)
+                  nodes.append(a)
+              for i,j in edges: top.addBond(nodes[i],nodes[j])
+              return top
+          definition={'LIG':([('C','C',False),('O','O',False),('H','H',True)],[('C','O'),('C','H')])}
+          with patch.object(app.Modeller,'addHydrogens',capture):
+              fs=make('alanine-dipeptide.pdb')
+              check(fs,'standard',500)
+              fs=make('1BHL.pdb')
+              register(fs)
+              check(fs,'1BHL registered',50)
+              fs=make('alanine-dipeptide.pdb')
+              rng=random.Random(366)
+              for n in (1,3,10,100,500):
+                  for step in range(20):
+                      names=rng.choices(['LIG','ALA'],k=n)
+                      edges=[(i,i-1) for i in range(1,n) if rng.random()<0.5]
+                      for f in fs:
+                          f.topology=graph(names,edges)
+                          f._downloadNonstandardDefinitions=lambda:definition
+                      check(fs)
+              print('CONTROL 100 synthetic graphs match')
+              for n in [100,500]:
+                  for f in fs: f.topology=graph(['LIG']*n,[(i,i-1) for i in range(1,n)])
+                  check(fs,'all matches',2)
+              for f in fs:
+                  f.topology=graph(['ALA']*5000,[(i,i-1) for i in range(1,5000)])
+                  f._downloadNonstandardDefinitions=lambda:{}
+              check(fs,'standard chain',5)
+              register(fs)
+              check(fs,'unused registered template',5)
+          PY
+      - name: Run the full suite including actual hydrogen placement
+        if: always()
+        run: pytest -q --tb=short pdbfixer
