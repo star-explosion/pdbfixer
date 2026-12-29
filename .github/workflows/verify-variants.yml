@@ -1,7 +1,7 @@
-name: Check lazy external bond indexing against both prior revisions
+name: Compare end-to-end method calls on PDBFixer test fixtures
 on:
   push:
-    branches: ['verify/variants-2218d13']
+    branches: ['verify/full-method-2218d13']
 permissions:
   contents: read
 jobs:
@@ -11,17 +11,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.11','3.15']
+        python: ['3.11']
     defaults:
       run:
         shell: bash -el {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: openmm/pdbfixer
           ref: 27bdac6bebc1e646e2cb6e7b21e15b902c101903
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: 2218d13bebde5c89d4479e6ecf6395deab2d751e
           path: review-patch
@@ -35,12 +35,11 @@ jobs:
           test "$(git -C review-patch rev-parse HEAD^)" = 28a1e0102e53b94d26cc271e113345685058b838
           test "$(git -C review-patch rev-parse HEAD^^)" = 745734a668ac91d062ab028e375f45c56684810b
           git -C review-patch diff HEAD^^ HEAD^ | git apply -
-          cp pdbfixer/pdbfixer.py "$RUNNER_TEMP/previous.py"
           git -C review-patch diff HEAD^ HEAD | git apply -
           git diff --check
           git diff --stat
           echo "INPUT master $(git rev-parse HEAD) candidate $(git -C review-patch rev-parse HEAD)"
-      - uses: conda-incubator/setup-miniconda@v4
+      - uses: conda-incubator/setup-miniconda@be893c923ea9cf1cf7cd510fbdde27c7e18cbdcb
         with:
           miniforge-version: latest
           python-version: ${{ matrix.python }}
@@ -48,103 +47,97 @@ jobs:
           environment-file: devtools/environment-dev.yaml
       - name: Install PDBFixer
         run: pip install -e .
-      - name: Compare selections on both revisions
+
+      - name: Compare the public method with the same seeds and a repeated original
+        env:
+          OPENMM_CPU_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+          PYTHONHASHSEED: "71"
         run: |
+          set -eu
           python -u - <<'PY'
           from pathlib import Path
-          import os, platform, timeit, subprocess, statistics, tracemalloc, gc, random
-          from unittest.mock import patch
-          import openmm, openmm.app as app
+          import gc,itertools,os,random,statistics as st,subprocess,platform,time
+          from collections import Counter
+          import numpy as np
+          import openmm,openmm.app as app
+          from openmm import unit
           import pdbfixer.pdbfixer as mod
           src='pdbfixer/pdbfixer.py'
           assert Path(mod.__file__).resolve()==Path(src).resolve()
-          print('ENV',platform.python_version(),openmm.__version__,mod.__file__)
-          base=vars(mod).copy()
-          exec(compile(subprocess.check_output(['git','show','HEAD:'+src]),'master/pdbfixer.py','exec'),base)
-          prior=vars(mod).copy()
-          exec(compile((Path(os.environ['RUNNER_TEMP'])/'previous.py').read_bytes(),'prior/pdbfixer.py','exec'),prior)
+          ref=vars(mod).copy()
+          exec(compile(subprocess.check_output(['git','show','HEAD:'+src]),'master/pdbfixer.py','exec'),ref)
+          baseline=ref['PDBFixer']
+          candidate=mod.PDBFixer
+          assert baseline is not candidate
+          assert baseline.addMissingHydrogens.__code__.co_filename=='master/pdbfixer.py'
+          assert Path(candidate.addMissingHydrogens.__code__.co_filename).resolve()==Path(src).resolve()
           root=Path('pdbfixer/tests/data')
-          classes=[base['PDBFixer'],prior['PDBFixer'],mod.PDBFixer]
-          def capture(self,variants,**kwargs):
-              self.topology.captured = variants
-          def run(f):
-              f.addMissingHydrogens()
-              return f.topology.captured
-          def check(fixers,label=None,loops=1):
-              a,b,c=map(run,fixers)
-              assert a==b==c
-              if label is None: return
+          backend=openmm.Platform.getPlatformByName('Reference')
+          print('ENV',platform.python_version(),openmm.__version__,np.__version__,backend.getName(),os.environ['OPENMM_CPU_THREADS'],next(v.strip() for v in Path('/proc/cpuinfo').read_text().splitlines() if v.startswith('model name')))
+          print('METHOD timings in ms around real addMissingHydrogens, prefilled CCD cache; fresh input per call, same random seed in each triplet, 0 & 2 upstream, 1 PR')
+          def make(cls,label):
+              name={'control':'alanine-dipeptide','registered':'1BHL','default':'1BHL','subset':'4JSV'}[label]
+              f=cls(filename=str(root/(name+'.pdb')),platform=backend)
+              if label=='registered':
+                  pdb=app.PDBFile(str(root/'CAS.pdb'))
+                  model=app.Modeller(pdb.topology,pdb.positions)
+                  model.delete([list(model.topology.atoms())[-1]])
+                  terminal=[atom.name in ('H2','OXT','HXT') for atom in model.topology.atoms()]
+                  f.registerTemplate(model.topology,model.positions,terminal)
+              elif label=='subset':
+                  f.removeChains(chainIndices=[0,1,2])
+              return f
+          def inspect_output(f,label):
+              top=f.topology
+              chains=tuple((c.index,c.id) for c in top.chains())
+              residues=tuple((r.index,r.name,r.id,r.insertionCode,r.chain.index) for r in top.residues())
+              atoms=tuple((a.index,a.name,a.id,a.element.symbol if a.element else None,a.residue.index) for a in top.atoms())
+              edges=tuple((b[0].index,b[1].index,str(b.type),b.order) for b in top.bonds())
+              units=np.asarray(f.positions.value_in_unit(unit.nanometer),dtype=np.float64)
+              assert units.shape==(len(atoms),3) and np.isfinite(units).all()
+              h=[(r.name,sum(a.element==app.element.hydrogen for a in r.atoms())) for r in top.residues()]
+              if label in ('default','registered'):
+                  assert any(name=='CAS' for name,v in h)
+                  assert all(v==(10 if label=='default' else 9) for name,v in h if name=='CAS')
+              if label=='subset':
+                  assert any(name=='ADP' for name,v in h)
+                  assert all(v==15 for name,v in h if name=='ADP')
+                  assert all(v==0 for name,v in h if name in ('MG','MGF'))
+              return (chains,residues,atoms,edges),units
+          orders=list(itertools.permutations([0,1,2]))
+          cache={}
+          for label in ['control','registered','default','subset']:
+              probe=make(baseline,label)
+              probe._ccdCache.update(cache)
+              definitions=probe._downloadNonstandardDefinitions()
+              cache.update(probe._ccdCache)
+              print('INPUT',label,'pre',probe.topology.getNumAtoms(),probe.topology.getNumBonds(),'cached',sorted(definitions))
+              if label=='default':assert 'CAS' in definitions
+              if label=='subset':assert 'ADP' in definitions
               times=[[],[],[]]
-              for r in range(9):
-                  for k in (r%3,(r+1)%3,(r+2)%3):
-                      times[k].append(timeit.timeit(lambda:run(fixers[k]),number=loops)*1000/loops)
-              peaks=[]
-              for f in fixers:
-                  gc.collect()
-                  tracemalloc.start()
-                  run(f)
-                  peaks.append(tracemalloc.get_traced_memory()[1])
-                  tracemalloc.stop()
-              before,eager,after=map(statistics.median,times)
-              print('RESULT',label,'residues',len(a),'matched',sum(x is not None for x in a),'ms',round(before,6),round(eager,6),round(after,6),'ratio',round(before/after,2),'traced bytes',peaks)
-          def make(name):
-              fs=[cls(filename=str(root/name)) for cls in classes]
-              for f in fs: f._downloadNonstandardDefinitions=lambda:{}
-              return fs
-          def register(fs):
-              pdb=app.PDBFile(str(root/'CAS.pdb'))
-              m=app.Modeller(pdb.topology,pdb.positions)
-              m.delete([list(m.topology.atoms())[-1]])
-              terminal=[x.name in ('H2','OXT','HXT') for x in m.topology.atoms()]
-              for f in fs: f.registerTemplate(m.topology,m.positions,terminal)
-          def graph(names,edges):
-              top=app.Topology()
-              chain=top.addChain()
-              nodes=[]
-              for name in names:
-                  res=top.addResidue(name,chain)
-                  a=top.addAtom('C',app.element.carbon,res)
-                  b=top.addAtom('O',app.element.oxygen,res)
-                  top.addBond(a,b)
-                  nodes.append(a)
-              for i,j in edges: top.addBond(nodes[i],nodes[j])
-              return top
-          definition={'LIG':([('C','C',False),('O','O',False),('H','H',True)],[('C','O'),('C','H')])}
-          with patch.object(app.Modeller,'addHydrogens',capture):
-              fs=make('alanine-dipeptide.pdb')
-              check(fs,'standard',500)
-              fs=make('1BHL.pdb')
-              register(fs)
-              check(fs,'1BHL registered',50)
-              fs=make('alanine-dipeptide.pdb')
-              rng=random.Random(366)
-              for n in (1,3,10,100,500):
-                  for step in range(20):
-                      names=rng.choices(['LIG','ALA'],k=n)
-                      edges=[(i,i-1) for i in range(1,n) if rng.random()<0.5]
-                      for f in fs:
-                          f.topology=graph(names,edges)
-                          f._downloadNonstandardDefinitions=lambda:definition
-                      check(fs)
-              print('CONTROL 100 synthetic graphs match')
-              for n in [100,500]:
-                  for f in fs: f.topology=graph(['LIG']*n,[(i,i-1) for i in range(1,n)])
-                  check(fs,'all matches',2)
-                  with patch.object(fs[-1].topology,'bonds',wraps=fs[-1].topology.bonds) as scans:
-                      run(fs[-1])
-                      assert scans.call_count==1
-                      print('CONTROL',n,'matching residues, topology scans',scans.call_count)
-              for f in fs:
-                  f.topology=graph(['ALA']*5000,[(i,i-1) for i in range(1,5000)])
-                  f._downloadNonstandardDefinitions=lambda:{}
-              check(fs,'standard chain',5)
-              register(fs)
-              check(fs,'unused registered template',5)
-              with patch.object(fs[-1].topology,'bonds',wraps=fs[-1].topology.bonds) as scans:
-                  run(fs[-1])
-                  assert scans.call_count==0
-                  print('CONTROL unused registered template, topology scans',scans.call_count)
+              errors=[]
+              for i in range(-1,12):
+                  result={}
+                  for k in orders[i%6]:
+                      f=make(candidate if k==1 else baseline,label)
+                      f._ccdCache.update(cache)
+                      gc.collect()
+                      random.seed(2740+i)
+                      np.random.seed(2740+i)
+                      start=time.perf_counter()
+                      f.addMissingHydrogens()
+                      elapsed=(time.perf_counter()-start)*1000
+                      if i>=0:times[k].append(elapsed)
+                      assert set(f._ccdCache)==set(cache)
+                      result[k]=inspect_output(f,label)
+                  assert result[0][0]==result[1][0]==result[2][0]
+                  errors.append([float(np.max(np.abs(result[0][1]-result[k][1]))) for k in (1,2)])
+                  if i==-1:print('WARM',label,'output counts chain/residue/atom/bond',list(map(len,result[0][0])),'max diff nm',errors[-1])
+              print('MATCH',label,'13 triples discrete topology including IDs/order, max abs diff nm PR/master and master/master',np.max(errors,axis=0).tolist(),'nonidentical pairs',np.count_nonzero(errors,axis=0).tolist())
+              print('RAW',label,[[round(t,5) for t in col]for col in times])
+              a,b,c=times
+              print('RESULT',label,'median ms base,PR,base2',list(map(st.median,times)),'wins',sum(x>y for x,y in zip(a,b)),'of',len(a),'median paired base minus PR ms',st.median(x-y for x,y in zip(a,b)),'median absolute repeated-base distance ms',st.median(abs(x-z) for x,z in zip(a,c)))
+          print('PASS four fixture cases, full method including placement and minimization')
           PY
-      - name: Run the full suite including actual hydrogen placement
-        if: always()
-        run: pytest -q --tb=short pdbfixer
